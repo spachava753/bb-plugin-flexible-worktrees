@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeMessageDispatchHookContext, makeHostResponse, makeThreadResponse, experimental_scanPublicSdkOnly } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
 import { inputsSchema } from "./contract";
-import { DEFAULT_PATH_TEMPLATE, type Inputs, type Plan } from "./inputs";
+import type { Inputs, Plan } from "./inputs";
 
 const signal = new AbortController().signal;
 const report = { step() {}, log() {} };
@@ -85,10 +85,10 @@ it("asks core for a branch name only when a new branch's name is blank, and neve
 });
 
 it("locates attached checkouts for core to claim and share, and nothing it would create", async () => {
-  const locate = async (inputs: Record<string, unknown>, plan?: { plan: Plan; warnings: string[] }) => {
+  const locate = async (inputs: Record<string, unknown>, path?: string | null) => {
     const t = launch("attach", method => {
-      if (method !== "plan" || !plan) throw new Error(`Unexpected ${method}`);
-      return plan;
+      if (method !== "locate" || path === undefined) throw new Error(`Unexpected ${method}`);
+      return { path };
     }, () => [], inputs);
     const located = await t.provider.locate!({ host: t.base.host, projectCheckout: t.base.projectCheckout, inputs: t.base.inputs });
     const calls = t.harness.experimental_hostRpcCalls;
@@ -99,14 +99,13 @@ it("locates attached checkouts for core to claim and share, and nothing it would
   for (const inputs of [{ target: "new" }, { target: "pr", number: 7 }]) {
     expect(await locate(inputs)).toEqual({ located: null, calls: [] });
   }
-  const attached = await locate({ target: "path", path: "~/repo" }, planned("attach"));
+  // Core also locates before restores and retries, so this asks the host's Git-only lookup, never plan (or a receipt).
+  const attached = await locate({ target: "path", path: "~/repo" }, "/canonical/repo");
   expect(attached.located).toEqual({ path: "/canonical/repo", reuse: true });
-  expect(attached.calls[0]!.input).toMatchObject({ source: "/repo", inputs: { target: "path", path: "~/repo" }, pathTemplate: DEFAULT_PATH_TEMPLATE });
-  expect(attached.calls[0]!.input).not.toHaveProperty("pathKey");
-  // A branch (or a PR's branch) attaches the worktree that has it checked out, else gets a new worktree.
-  expect((await locate({ target: "branch", branch: "x" }, planned("attach"))).located).toEqual({ path: "/canonical/repo", reuse: true });
-  expect((await locate({ target: "pr", number: 7, checkout: "branch" }, planned("attach"))).located).toEqual({ path: "/canonical/repo", reuse: true });
-  expect((await locate({ target: "branch", branch: "x" }, planned("local-branch"))).located).toBeNull();
+  expect(attached.calls).toEqual([expect.objectContaining({ method: "locate", input: { source: "/repo", inputs: { target: "path", path: "~/repo" } } })]);
+  expect((await locate({ target: "branch", branch: "x" }, "/canonical/repo")).located).toEqual({ path: "/canonical/repo", reuse: true });
+  expect((await locate({ target: "pr", number: 7, checkout: "branch" }, "/canonical/repo")).located).toEqual({ path: "/canonical/repo", reuse: true });
+  expect((await locate({ target: "branch", branch: "x" }, null)).located).toBeNull();
 });
 
 it("still runs on BB before 0.51, which calls create with version-1 contexts", async () => {

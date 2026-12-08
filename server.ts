@@ -128,14 +128,14 @@ export default function plugin(bb: BbPluginApi) {
   /**
    * An attached checkout's path is known before create, so core claims it then and a thread joins the environment
    * already recorded there (BB's version-1 adapter folded such creates into it). Worktrees this plugin creates
-   * return null: their paths can depend on launch-time names ({pathKey}, BB's branch name).
+   * return null: their paths can depend on launch-time names ({pathKey}, BB's branch name). Core also locates
+   * before restores and retries, so the host answers from Git state alone, never from a fresh plan.
    */
   async function locate(ctx: LocateContext) {
     const { inputs } = ctx;
     if (inputs.target === "new" || (inputs.target === "pr" && inputs.checkout === "detached")) return null;
-    // Attach plans never read the template; the project (and so its template) isn't part of locate's context.
-    const { plan: p } = await host.call("plan", { source: ctx.projectCheckout.path, inputs, pathTemplate: DEFAULT_PATH_TEMPLATE }, { hostId: ctx.host.id, timeoutMs: 60_000 });
-    return p.action === "attach" ? { path: p.path, reuse: true } : null;
+    const { path } = await host.call("locate", { source: ctx.projectCheckout.path, inputs }, { hostId: ctx.host.id, timeoutMs: 60_000 });
+    return path === null ? null : { path, reuse: true };
   }
 
   const prStatus = registerPrStatus(bb, host);
