@@ -131,8 +131,8 @@ Then BB runs the repository's `.bb-env-setup.sh` as usual. Problems in these ste
 - Existing branches only ever move by a fast-forward, which runs inside the new worktree after it has checked the branch out, so the branch can't be checked out elsewhere meanwhile. Diverged branches are used as-is, and fast-forward can be turned off per launch. The only refs the plugin overwrites are its own `refs/flexible-worktrees/pr/<remote>/<n>`.
 - Existing destinations are refused, including empty directories. No force/reset/clean commands are used.
 - Git runs with argument arrays, never shell interpolation. This does not disable existing Git hooks or filters: creating a worktree runs Git's ordinary checkout behavior.
-- Canonical paths are claimed through BB before creation. A plugin-local ownership receipt lets retries reuse the original plan and recognize an already-created worktree without overwriting its files. A mismatched receipt is refused.
-- Attached checkouts can be shared, so concurrent agents may edit the same files. Use separate worktrees for isolation.
+- Canonical paths are claimed through BB: an attached checkout before launch, and a new worktree when its creation returns, since its path can depend on names BB assigns at launch (BB before 0.51 claims it before creation). Until then, the plugin refuses a destination that already exists, and Git refuses to add a worktree over one. A plugin-local ownership receipt lets retries reuse the original plan and recognize an already-created worktree without overwriting its files. A mismatched receipt is refused.
+- Attached checkouts can be shared, so concurrent agents may edit the same files: a thread that attaches a checkout another BB environment in the same project already uses joins that environment. Use separate worktrees for isolation.
 
 ## CLI
 
