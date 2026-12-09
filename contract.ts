@@ -13,6 +13,8 @@ export const hostContract = defineRpcContract({
     input: z.object({ source: z.string(), inputs: inputsSchema, pathTemplate: templateSchema, pathKey: z.string().optional(), suggestedBranch: z.string().optional() }),
     output: planResultSchema,
   },
+  // The checkout an attach target resolves to, for core's locate(); null when launching creates a worktree.
+  locate: { input: z.object({ source: z.string(), inputs: inputsSchema }), output: z.object({ path: z.string().nullable() }) },
   create: {
     // `restoreFrom` is a destroyed environment's pathKey: reattach the worktree it left behind, never create one.
     input: z.object({ plan: planSchema, inputs: inputsSchema, pathKey: z.string(), initSubmodules: z.boolean(), restoreFrom: z.string().optional() }),

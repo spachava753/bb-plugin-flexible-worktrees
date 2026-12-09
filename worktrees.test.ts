@@ -7,7 +7,7 @@ import { choices, liveBranches } from "./worktree/choices";
 import { create } from "./worktree/create";
 import { git, list } from "./worktree/git";
 import { repoOf } from "./worktree/github";
-import { plan } from "./worktree/plan";
+import { attachedCheckout, plan } from "./worktree/plan";
 
 let temp: string, source: string, data: string;
 const commit = (cwd: string, message: string) => git(cwd, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", message]);
@@ -228,6 +228,41 @@ describe("branch by name", () => {
     await expect(resolve({ target: "branch", branch: "bad:ref" })).rejects.toThrow("valid branch");
     await expect(resolve({ target: "branch", branch: "missing" })).rejects.toThrow("doesn't exist");
     expect(await list(source)).toHaveLength(1);
+  });
+});
+
+describe("locating attached checkouts", () => {
+  const attached = (inputs: unknown) => attachedCheckout({ source, inputs: inputsSchema.parse(inputs) });
+  it("finds the checkout a path or checked-out branch attaches, and nothing for targets that create", async () => {
+    await mkdir(join(source, "sub"));
+    await symlink(source, join(temp, "link"));
+    expect(await attached({ target: "path", path: join(temp, "link") })).toBe(source);
+    await expect(attached({ target: "path", path: join(source, "sub") })).rejects.toThrow("not a subdirectory");
+    expect(await attached({ target: "branch", branch: "main" })).toBe(source);
+    await git(source, ["branch", "free"]);
+    // A free branch would get a new worktree; locating never computes its destination, so a folder override can't fail it.
+    expect(await attached({ target: "branch", branch: "free", location: { folder: "repo" } })).toBeNull();
+    expect(await attached({ target: "new" })).toBeNull();
+    expect(await attached({ target: "branch", branch: "main", remote: "nowhere" })).toBeNull();
+    // Without gh or a remote, a PR's branch can't be resolved, so there's nothing to attach; plan() reports why.
+    expect(await attached({ target: "pr", number: 7, checkout: "branch" })).toBeNull();
+    expect(await list(source)).toHaveLength(1);
+  });
+  it("answers from Git alone after a launch, where a fresh plan without the receipt would refuse", async () => {
+    await remoteFixture();
+    await git(source, ["push", "origin", "main:refs/heads/shared"]);
+    await git(source, ["fetch", "origin"]);
+    await git(source, ["branch", "--no-track", "shared"]);
+    const inputs = { target: "branch", branch: "shared", remote: "origin", localName: "shared-review" };
+    const r = await launch(inputs, "thr");
+    // Core locates before every restore and retry; the receipt-free plan now refuses the taken local name.
+    await expect(resolve(inputs)).rejects.toThrow("already exists");
+    expect(await attached(inputs)).toBeNull();
+    expect((await resolve(inputs, "thr")).plan.path).toBe(r.path);
+    // A launched branch that keeps its name is found in its own worktree, which restore then reattaches.
+    await git(source, ["branch", "later"]);
+    const later = await launch({ target: "branch", branch: "later" }, "thr-later");
+    expect(await attached({ target: "branch", branch: "later" })).toBe(later.path);
   });
 });
 

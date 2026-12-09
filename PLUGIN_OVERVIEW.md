@@ -32,4 +32,4 @@ The plugin never deletes worktrees or branches. Manage them with `git worktree` 
 
 ## Requirements
 
-Requires BB 0.43 or newer, Plugin SDK 0.4.87 or newer, and Git 2.31 or newer on the selected machine. The GitHub CLI (`gh`) is optional and enables the pull request list and status bar. Like other BB plugins, it runs as full-trust code and can access files on the selected machine.
+Requires BB 0.51 or newer, Plugin SDK 0.6.216 or newer, and Git 2.31 or newer on the selected machine. The GitHub CLI (`gh`) is optional and enables the pull request list and status bar. Like other BB plugins, it runs as full-trust code and can access files on the selected machine.

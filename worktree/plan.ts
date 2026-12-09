@@ -45,6 +45,34 @@ export async function plan(args: PlanArgs, signal?: AbortSignal): Promise<PlanRe
   return { plan: p, warnings: ctx.warnings };
 }
 
+/**
+ * The checkout these inputs attach, for core's locate(), or null when launching would create a worktree. Makes the
+ * same attach decision as plan() (shared helpers below), but reads no receipt, template, or destination, so it gives
+ * the same answer before, during, and after a launch: once a launch has checked a branch out, its own worktree is
+ * the one found. A PR whose branch can't be looked up (offline, gh signed out, gone) has nothing to attach, so that
+ * returns null and plan() reports the problem; a missing path or a Git failure throws.
+ */
+export async function attachedCheckout(args: { source: string; inputs: Inputs }, signal?: AbortSignal): Promise<string | null> {
+  const { inputs } = args;
+  if (inputs.target === "path") return checkoutRoot(inputs.path, signal);
+  if (inputs.target === "new" || (inputs.target === "pr" && inputs.checkout === "detached")) return null;
+  const r = repo(await checkoutRoot(args.source, signal), signal);
+  try {
+    const remotes = await r.remotes();
+    if (inputs.remote && (inputs.remote.startsWith("-") || !remotes.includes(inputs.remote))) return null;
+    const target = inputs.target === "branch" ? { branch: inputs.branch, remote: inputs.remote }
+      : await pullBranch(r, remotes, inputs.remote || defaultRemote(remotes), inputs.number, inputs.remote);
+    if (!target || target.branch.startsWith("-")) return null;
+    const local = await usableLocal(r, target.branch, target.remote);
+    return local?.worktree ? await checkoutRoot(local.worktree, signal) : null;
+  } catch (error) {
+    // Offline, gh signed out, or a PR that's gone: nothing can be attached, so create() and its receipt decide.
+    signal?.throwIfAborted();
+    if (inputs.target === "pr") return null;
+    throw error;
+  }
+}
+
 async function context(r: Repo, inputs: Exclude<Inputs, { target: "path" }>, template: string, pathKey?: string): Promise<Ctx> {
   const remotes = await r.remotes();
   if (inputs.remote && (inputs.remote.startsWith("-") || !remotes.includes(inputs.remote))) throw new Error(`\`${inputs.remote}\` isn't a configured Git remote`);
@@ -139,6 +167,11 @@ async function planNew(ctx: Ctx, branch: string, baseInput: string | undefined):
 }
 
 type BranchOptions = { remote?: string; localName?: string; fastForward: boolean; mergeBase?: string };
+/** The local branch a branch target uses as-is: `branch`, unless a remote was requested that it doesn't track. */
+async function usableLocal(r: Repo, branch: string, remote?: string) {
+  const local = await localBranch(r, branch);
+  return local && (!remote || local.upstream === trackingRef({ remote, branch })) ? local : null;
+}
 /** A branch by name: attach the worktree that has it, check out the free local branch, or fetch and track it. */
 async function planBranch(ctx: Ctx, branch: string, opts: BranchOptions): Promise<Plan> {
   const { r } = ctx;
@@ -147,8 +180,8 @@ async function planBranch(ctx: Ctx, branch: string, opts: BranchOptions): Promis
   const mergeBase = async (remote?: string) => opts.mergeBase
     ?? (remote ? await pullBase(r, branch, remote).then(b => b && `${remote}/${b}`) : undefined)
     ?? await ctx.defaultLabel();
-  const local = await localBranch(r, branch);
-  if (local && (!opts.remote || local.upstream === trackingRef({ remote: opts.remote, branch }))) {
+  const local = await usableLocal(r, branch, opts.remote);
+  if (local) {
     const mergeBaseBranch = await mergeBase(local.upstreamRemote || undefined);
     if (local.worktree) {
       return { action: "attach", source: r.dir, path: await checkoutRoot(local.worktree, r.signal), branch, start: "", startLabel: "", mergeBaseBranch };
@@ -189,21 +222,31 @@ async function planBranch(ctx: Ctx, branch: string, opts: BranchOptions): Promis
   };
 }
 
-/** A pull request: detached at its head, or (same-repo PRs) its branch via planBranch. */
-async function planPull(ctx: Ctx, number: number, checkout: "detached" | "branch", explicitRemote?: string): Promise<Plan> {
-  const { r } = ctx;
+/** A PR's details and the remote that hosts it. */
+async function resolvePull(r: Repo, remotes: string[], fallback: string | undefined, number: number, explicitRemote?: string) {
   // An explicit remote scopes gh to that remote's repository; a non-GitHub-shaped URL skips gh and uses raw refs.
   const scoped = explicitRemote ? await remoteRepo(r, explicitRemote) : undefined;
   const details = explicitRemote && !scoped ? { status: "unavailable" as const } : await pullDetails(r, number, scoped);
   if (details.status === "missing") throw new Error(`PR #${number} wasn't found${scoped ? ` in ${scoped}` : ""}`);
-  let remote = ctx.remote;
+  let remote = fallback;
   if (!explicitRemote && details.status === "found" && details.repo) {
     // Fetch from the remote that hosts the PR (host/owner/repo), such as upstream in a fork workflow.
     remote = undefined;
-    for (const candidate of ctx.remotes) if ((await remoteRepo(r, candidate))?.toLowerCase() === details.repo.toLowerCase()) { remote = candidate; break; }
+    for (const candidate of remotes) if ((await remoteRepo(r, candidate))?.toLowerCase() === details.repo.toLowerCase()) { remote = candidate; break; }
     if (!remote) throw new Error(`PR #${number} is in \`${details.repo}\`, which isn't a configured remote. Add it as a remote, or choose the remote explicitly.`);
   }
   if (!remote) throw new Error("This repository has no remote that hosts the PR");
+  return { details, remote };
+}
+/** The branch a same-repository PR's `checkout: "branch"` uses, or null when it can't be resolved that way. */
+async function pullBranch(r: Repo, remotes: string[], fallback: string | undefined, number: number, explicitRemote?: string) {
+  const { details, remote } = await resolvePull(r, remotes, fallback, number, explicitRemote);
+  return details.status === "found" && !details.pull.fork ? { branch: details.pull.head, remote } : null;
+}
+/** A pull request: detached at its head, or (same-repo PRs) its branch via planBranch. */
+async function planPull(ctx: Ctx, number: number, checkout: "detached" | "branch", explicitRemote?: string): Promise<Plan> {
+  const { r } = ctx;
+  const { details, remote } = await resolvePull(r, ctx.remotes, ctx.remote, number, explicitRemote);
   const mergeBase = details.status === "found" ? `${remote}/${details.pull.base}` : await ctx.defaultLabel();
   if (checkout === "branch") {
     if (details.status !== "found") throw new Error("Checking out a PR's branch needs the GitHub CLI (gh) signed in on this machine. Use Detached instead.");

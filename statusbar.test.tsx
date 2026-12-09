@@ -33,7 +33,7 @@ async function mount(row: StatusRow, settings: Record<string, boolean>, git: { s
     const [open, setOpen] = useState(false);
     if (!segment.useVisible!(input)) return <p>hidden</p>;
     const segments = [{ key: "flexible-worktrees/pull-request-status", pluginId: "flexible-worktrees" }, ...git.segments.map(key => ({ key, pluginId: key.split("/")[0]! }))];
-    const props = { ...input, segments, isExpanded: open, onToggle: () => setOpen(o => !o) };
+    const props = { ...input, segments, isExpanded: open, onToggle: () => setOpen(o => !o), toggleRef: () => {}, collapseRef: () => {} };
     const { summary: Summary, action: Action, details: Details } = segment;
     return <div><Summary {...props} />{Action && <Action {...props} />}{Details && <Details {...props} />}</div>;
   }

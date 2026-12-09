@@ -1,60 +1,111 @@
 import { describe, expect, it, vi } from "vitest";
-import { createFakePluginHost, makeMessageDispatchHookContext, makeThreadResponse, makeHostResponse, experimental_scanPublicSdkOnly } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, makeMessageDispatchHookContext, makeHostResponse, experimental_scanPublicSdkOnly } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
 import { inputsSchema } from "./contract";
-import type { Plan } from "./inputs";
+import type { Inputs, Plan } from "./inputs";
 
 const signal = new AbortController().signal;
 const report = { step() {}, log() {} };
+type Harness = ReturnType<typeof createFakePluginHost>["harness"];
 
-it("registers retention policy and makes cleanup non-destructive", async () => {
+/** The registered provider, narrowed to the version-2 contexts it declares. */
+function providerOf(harness: Harness) {
+  const provider = harness.registrations.environmentProviders.get("flexible-worktrees")!;
+  if (provider.apiVersion !== 2) throw new Error("Expected a version-2 environment provider");
+  return provider;
+}
+/** Core's version-2 create steps. setup() and adopt() must stay unused: core runs setup after create returns. */
+function steps(branch = "bb/test") {
+  return {
+    environment: { id: "env_new", name: null, projectId: "proj_1" },
+    branchName: vi.fn(async () => branch), setup: vi.fn(async () => {}), adopt: vi.fn(async () => {}),
+  };
+}
+
+it("declares the version-2 API with retention policy, thread path keys, and non-destructive cleanup", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "flexible-worktrees" });
   plugin(bb);
-  const provider = harness.registrations.environmentProviders.get("flexible-worktrees")!;
-  expect(provider.policy.retireGraceMs).toBeNull();
+  const provider = providerOf(harness);
+  expect(provider.policy).toEqual({ retireGraceMs: null, pathKeys: "per-environment" });
   expect(await provider.remove({ environment: null, hostId: null, path: null, pathKey: "key", resource: null, attempt: 1, report, signal })).toEqual({ status: "removed" });
   expect(harness.experimental_hostRpcCalls).toHaveLength(0);
   await harness.lifecycle.dispose();
 });
 
-type Envs = () => unknown[];
-function launch(action: Plan["action"], hostRpc: (method: string) => unknown, envs: Envs = () => []) {
+type Envs = (args: { offset?: number }) => unknown[];
+function launch(action: Plan["action"], hostRpc: (method: string) => unknown, envs: Envs = () => [], inputValue?: unknown) {
   const { bb, harness } = createFakePluginHost({
     pluginId: "flexible-worktrees", experimental_callHostRpc: ({ method }) => hostRpc(method),
-    sdk: { environments: { list: async () => envs() } } as never,
+    sdk: { environments: { list: async (args: { offset?: number }) => envs(args) } } as never,
   });
   plugin(bb);
   const fixture = makeMessageDispatchHookContext();
-  const claim = vi.fn(async () => true);
-  const inputs = inputsSchema.parse(action === "attach" ? { target: "path", path: "/repo" } : { target: "pr", number: 7 });
-  const provider = harness.registrations.environmentProviders.get("flexible-worktrees")!;
-  const base = { project: fixture.project!, host: makeHostResponse(), projectCheckout: { path: "/repo", experimental_ownsPath: false }, gitRemote: null, inputs };
+  const inputs = inputsSchema.parse(inputValue ?? (action === "attach" ? { target: "path", path: "/repo" } : { target: "pr", number: 7 }));
+  const provider = providerOf(harness);
+  const base = { project: fixture.project!, host: makeHostResponse(), projectCheckout: { path: "/repo", ownsPath: false }, gitRemote: null, inputs };
+  const core = steps();
   return {
-    harness, claim, provider, base,
-    create: () => provider.create({ ...base, thread: makeThreadResponse(), suggestedBranchName: "bb/test", attempt: 1, pathKey: "key", experimental_claimPath: claim, report, signal }),
+    harness, provider, base, core,
+    create: (log: (line: string) => void = () => {}) => provider.create({ ...base, ...core, attempt: 1, pathKey: "key", report: { step() {}, log }, signal }),
   };
 }
 const planned = (action: Plan["action"]): { plan: Plan; warnings: string[] } => ({
   plan: { action, source: "/repo", path: "/canonical/repo", branch: "", start: "refs/flexible-worktrees/pr/7", startLabel: "PR #7", mergeBaseBranch: "origin/main" }, warnings: [],
 });
 
-it.each(["attach", "detached"] as const)("claims the canonical path before allowing mutations (%s)", async action => {
-  const t = launch(action, method => {
-    if (method !== "plan") throw new Error("Must not mutate when claim failed");
-    return planned(action);
-  });
-  t.claim.mockResolvedValue(false);
-  expect((await t.create()).status).toBe("failed");
-  expect(t.claim).toHaveBeenCalledWith("/canonical/repo");
-  await t.harness.lifecycle.dispose();
-});
-
-it("owns created worktrees and reports the merge base, but never owns attached checkouts", async () => {
+it("owns created worktrees and reports the merge base, but never owns attached checkouts or asks core to set up early", async () => {
   for (const action of ["attach", "detached"] as const) {
     const t = launch(action, method => method === "plan" ? planned(action) : { path: "/canonical/repo", log: ["Copied 1 file"] });
     expect(await t.create()).toEqual({ status: "created", path: "/canonical/repo", ownsPath: action !== "attach", mergeBaseBranch: "origin/main" });
+    // Setup scripts may need provisioned files (.worktreeinclude, submodules), so core runs them after create returns.
+    expect(t.core.setup).not.toHaveBeenCalled();
+    expect(t.core.adopt).not.toHaveBeenCalled();
     await t.harness.lifecycle.dispose();
   }
+});
+
+it("asks core for a branch name only when a new branch's name is blank, and never when restoring", async () => {
+  const cases: [Inputs | Record<string, unknown>, string | undefined][] = [
+    [{ target: "new" }, "bb/test"], [{ target: "new", branch: "mine" }, undefined],
+    [{ target: "branch", branch: "x" }, undefined], [{ target: "pr", number: 7 }, undefined], [{ target: "path", path: "/repo" }, undefined],
+  ];
+  for (const [inputs, suggested] of cases) {
+    const t = launch("detached", method => method === "plan" ? planned("detached") : { path: "/canonical/repo", log: [] }, () => [], inputs);
+    await t.create();
+    expect(t.core.branchName).toHaveBeenCalledTimes(suggested ? 1 : 0);
+    const plan = t.harness.experimental_hostRpcCalls.find(c => c.method === "plan")!.input as Record<string, unknown>;
+    expect(plan.suggestedBranch).toBe(suggested);
+    await t.harness.lifecycle.dispose();
+  }
+  const t = launch("detached", method => method === "plan" ? planned("detached") : { path: "/canonical/repo", log: [] }, () => [], { target: "new" });
+  const environment = { id: "env_old", path: null, environmentProviderInstanceKey: "thr_x" } as never;
+  await t.provider.restore!({ ...t.base, ...t.core, attempt: 2, pathKey: "thr_x-2", previous: { environment, resource: null }, report, signal });
+  expect(t.core.branchName).not.toHaveBeenCalled();
+  await t.harness.lifecycle.dispose();
+});
+
+it("locates attached checkouts for core to claim and share, and nothing it would create", async () => {
+  const locate = async (inputs: Record<string, unknown>, path?: string | null) => {
+    const t = launch("attach", method => {
+      if (method !== "locate" || path === undefined) throw new Error(`Unexpected ${method}`);
+      return { path };
+    }, () => [], inputs);
+    const located = await t.provider.locate!({ host: t.base.host, projectCheckout: t.base.projectCheckout, inputs: t.base.inputs });
+    const calls = t.harness.experimental_hostRpcCalls;
+    await t.harness.lifecycle.dispose();
+    return { located, calls };
+  };
+  // New branches and detached PR checkouts always create a worktree, so locate doesn't ask the machine.
+  for (const inputs of [{ target: "new" }, { target: "pr", number: 7 }]) {
+    expect(await locate(inputs)).toEqual({ located: null, calls: [] });
+  }
+  // Core also locates before restores and retries, so this asks the host's Git-only lookup, never plan (or a receipt).
+  const attached = await locate({ target: "path", path: "~/repo" }, "/canonical/repo");
+  expect(attached.located).toEqual({ path: "/canonical/repo", reuse: true });
+  expect(attached.calls).toEqual([expect.objectContaining({ method: "locate", input: { source: "/repo", inputs: { target: "path", path: "~/repo" } } })]);
+  expect((await locate({ target: "branch", branch: "x" }, "/canonical/repo")).located).toEqual({ path: "/canonical/repo", reuse: true });
+  expect((await locate({ target: "pr", number: 7, checkout: "branch" }, "/canonical/repo")).located).toEqual({ path: "/canonical/repo", reuse: true });
+  expect((await locate({ target: "branch", branch: "x" }, null)).located).toBeNull();
 });
 
 const env = (providerId: string | null, managed: boolean, projectId = "other-project", id = `env_${providerId}`) => ({
@@ -66,19 +117,30 @@ it("refuses to attach a path another provider manages, warns when sharing, and f
   const managed = launch("attach", attach, () => [env("worktree", true)]);
   expect(await managed.provider.validate!(managed.base)).toEqual({ action: "refuse", message: expect.stringContaining("may remove it") });
   await expect(managed.create()).rejects.toThrow("may remove it");
-  expect(managed.claim).not.toHaveBeenCalled();
+  expect(managed.harness.experimental_hostRpcCalls.map(c => c.method)).not.toContain("create");
   await managed.harness.lifecycle.dispose();
 
   const logs: string[] = [];
   const shared = launch("attach", attach, () => [env("project-checkout", false), env("flexible-worktrees", true)]);
-  const created = await shared.provider.create({ ...shared.base, thread: makeThreadResponse(), suggestedBranchName: "bb/test", attempt: 1, pathKey: "key", experimental_claimPath: shared.claim, report: { step() {}, log: line => logs.push(line) }, signal });
-  expect(created).toEqual(expect.objectContaining({ status: "created", ownsPath: false }));
+  expect(await shared.create(line => logs.push(line))).toEqual(expect.objectContaining({ status: "created", ownsPath: false }));
   expect(logs.join("\n")).toContain("Another BB environment already uses this checkout");
   await shared.harness.lifecycle.dispose();
 
   const unknown = launch("attach", attach, () => { throw new Error("database busy"); });
   expect(await unknown.provider.validate!(unknown.base)).toEqual({ action: "refuse", message: expect.stringContaining("database busy") });
   await unknown.harness.lifecycle.dispose();
+});
+
+it("checks every page of environments at an attached path", async () => {
+  const projectId = makeMessageDispatchHookContext().project!.id;
+  const filler = Array.from({ length: 500 }, (_, i) => env("flexible-worktrees", false, projectId, `env_${i}`));
+  const pages = vi.fn(({ offset = 0 }: { offset?: number }) => offset === 0 ? filler : offset === 500 ? [env("project-checkout", false, projectId, "env_kb")] : []);
+  const t = launch("attach", method => method === "plan" ? planned("attach") : { path: "/canonical/repo", log: [] }, pages);
+  expect(await t.provider.validate!(t.base)).toEqual({ action: "refuse", message: expect.stringContaining("environment env_kb") });
+  expect(pages.mock.calls.map(([args]) => args)).toEqual([
+    expect.objectContaining({ path: "/canonical/repo", limit: 500, offset: 0 }), expect.objectContaining({ limit: 500, offset: 500 }),
+  ]);
+  await t.harness.lifecycle.dispose();
 });
 
 it("refuses to attach a checkout another provider's environment owns in the same project, but only warns otherwise", async () => {
@@ -90,15 +152,13 @@ it("refuses to attach a checkout another provider's environment owns in the same
   expect(refusal).toEqual({ action: "refuse", message: expect.stringContaining('owned by the "project-checkout" environment provider (environment env_kb)') });
   expect(refusal).toEqual({ action: "refuse", message: expect.stringContaining("bb environment delete env_kb") });
   await expect(owned.create()).rejects.toThrow("project-checkout");
-  expect(owned.claim).not.toHaveBeenCalled();
   await owned.harness.lifecycle.dispose();
 
   for (const envs of [[env("project-checkout", false, "other-project")], [env("flexible-worktrees", false, projectId)], [env(null, false, projectId)]]) {
     const logs: string[] = [];
     const t = launch("attach", attach, () => envs);
     expect(await t.provider.validate!(t.base)).toEqual({ action: "accept" });
-    const created = await t.provider.create({ ...t.base, thread: makeThreadResponse(), suggestedBranchName: "bb/test", attempt: 1, pathKey: "key", experimental_claimPath: t.claim, report: { step() {}, log: line => logs.push(line) }, signal });
-    expect(created).toEqual(expect.objectContaining({ status: "created", ownsPath: false }));
+    expect(await t.create(line => logs.push(line))).toEqual(expect.objectContaining({ status: "created", ownsPath: false }));
     expect(logs.join("\n")).toContain("Another BB environment already uses this checkout");
     await t.harness.lifecycle.dispose();
   }
@@ -109,13 +169,13 @@ it("restores from the previous environment's key, asking the host to reattach ra
     const t = launch(action, method => method === "plan" ? planned(action) : { path: "/canonical/repo", log: [] });
     // Core clears the path on destruction and hands restore a fresh pathKey.
     const environment = { id: "env_old", path: null, environmentProviderInstanceKey: instanceKey } as never;
-    const result = await t.provider.restore!({ ...t.base, thread: makeThreadResponse(), attempt: 3, pathKey: "thr_x-3", previous: { environment, resource: null }, experimental_claimPath: t.claim, report, signal });
+    const result = await t.provider.restore!({ ...t.base, ...t.core, attempt: 3, pathKey: "thr_x-3", previous: { environment, resource: null }, report, signal });
     expect(result).toEqual(expect.objectContaining({ status: "created", path: "/canonical/repo", ownsPath: action !== "attach" }));
     const calls = t.harness.experimental_hostRpcCalls;
     expect(calls.find(c => c.method === "plan")!.input).toMatchObject({ pathKey: from });
     expect(calls.find(c => c.method === "plan")!.input).not.toHaveProperty("suggestedBranch");
     expect(calls.find(c => c.method === "create")!.input).toMatchObject({ pathKey: "thr_x-3", restoreFrom: from });
-    expect(t.claim).toHaveBeenCalledWith("/canonical/repo");
+    expect(t.core.setup).not.toHaveBeenCalled();
     await t.harness.lifecycle.dispose();
   }
 });
@@ -151,13 +211,11 @@ it("uses the project's template and default source consistently for choices, pre
   const inputs = inputsSchema.parse({ target: "new", branch: "feature" });
   await harness.behavior.callRpc("preview", { ...scope, inputs });
   expect(planCalls().at(-1)).toMatchObject({ input: { source: "/repo", pathTemplate: "~/team/{repo}.{branch}" } });
-  const provider = harness.registrations.environmentProviders.get("flexible-worktrees")!;
-  const base = { project, host, projectCheckout: { path: "/repo", experimental_ownsPath: false }, gitRemote: null, inputs };
+  const provider = providerOf(harness);
+  const base = { project, host, projectCheckout: { path: "/repo", ownsPath: false }, gitRemote: null, inputs };
   expect(await provider.validate!(base)).toEqual({ action: "accept" });
   expect(planCalls().at(-1)).toMatchObject({ input: { pathTemplate: "~/team/{repo}.{branch}" } });
-  const claim = vi.fn(async () => true);
-  expect((await provider.create({ ...base, thread: makeThreadResponse(), suggestedBranchName: "bb/test", attempt: 1, pathKey: "key", experimental_claimPath: claim, report, signal })).status).toBe("created");
-  expect(claim).toHaveBeenCalledWith("/resolved/feature");
+  expect(await provider.create({ ...base, ...steps(), attempt: 1, pathKey: "key", report, signal })).toMatchObject({ status: "created", path: "/resolved/feature" });
   expect(planCalls().at(-1)).toMatchObject({ input: { source: "/repo", pathTemplate: "~/team/{repo}.{branch}", pathKey: "key" } });
   await harness.behavior.setSettings({ projectOverrides: JSON.stringify({ [project.id]: "~/project/{pathKey}" }) });
   expect(await harness.behavior.callRpc("choices", scope)).toMatchObject({ pathTemplate: "~/project/{pathKey}" });
