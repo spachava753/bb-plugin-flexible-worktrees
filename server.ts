@@ -10,13 +10,6 @@ const PROVIDER_ID = "flexible-worktrees";
 const LIST_PAGE_SIZE = 500;
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-/**
- * BB before 0.51 ignores `apiVersion` and `locate` and calls create and restore with version-1 contexts: no
- * `branchName()`, but a precomputed `suggestedBranchName` and `experimental_claimPath`. Reading both keeps the
- * plugin's BB 0.43+ promise; version 2 never sets them.
- */
-type LegacyContext = { suggestedBranchName?: string; experimental_claimPath?(path: string): Promise<boolean> };
-
 export default function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
     pathTemplate: {
@@ -91,10 +84,10 @@ export default function plugin(bb: BbPluginApi) {
   }
 
   type LocateContext = { host: { id: string }; projectCheckout: { path: string }; inputs: Inputs };
-  type LaunchContext = LocateContext & LegacyContext & {
+  type LaunchContext = LocateContext & {
     project: Pick<Project, "id" | "gitRemoteUrl">; pathKey: string; signal: AbortSignal; report: { step(message: string): void; log(message: string): void };
-    /** Version 2: BB's branch name, which settles with the thread's title. */
-    branchName?(): Promise<string>;
+    /** BB's branch name, which settles with the thread's title. */
+    branchName(): Promise<string>;
   };
   /**
    * Create a new environment, or restore a destroyed one from the files it left behind. Core gives a restore a
@@ -104,19 +97,15 @@ export default function plugin(bb: BbPluginApi) {
     const options = { hostId: ctx.host.id, signal: ctx.signal, timeoutMs: 1_800_000 };
     const restore = restoreFrom !== undefined;
     // Only a new branch left blank uses BB's name, which waits for the thread's title; other targets never ask.
-    const suggestedBranch = restore || ctx.inputs.target !== "new" || ctx.inputs.branch ? undefined
-      : typeof ctx.branchName === "function" ? await ctx.branchName() : ctx.suggestedBranchName;
+    const suggestedBranch = restore || ctx.inputs.target !== "new" || ctx.inputs.branch ? undefined : await ctx.branchName();
     ctx.report.step(restore ? "Resolving retained workspace" : "Resolving workspace");
     const { plan: p, warnings } = await checkAttach(await host.call("plan", {
       source: ctx.projectCheckout.path, inputs: ctx.inputs, pathTemplate: await templateFor(ctx.project),
       pathKey: restoreFrom ?? ctx.pathKey, ...(suggestedBranch ? { suggestedBranch } : {}),
     }, { ...options, timeoutMs: 180_000 }), ctx.project.id, ctx.host.id);
     for (const warning of warnings) ctx.report.log(warning);
-    // Version 2 claims attached checkouts through locate() before create, and the worktree's path when create
-    // returns it (core then runs the setup script, after provisioning, as before). Version 1 claims here.
-    if (ctx.experimental_claimPath && !await ctx.experimental_claimPath(p.path)) {
-      return { status: "failed" as const, message: "Another launch reserved this path. Choose a different folder or reuse its environment." };
-    }
+    // Core claims attached checkouts through locate() before create, and a new worktree's path when create returns
+    // it. Core then runs the setup script, after provisioning; calling setup(path) here would start it too early.
     ctx.report.step(p.action === "attach" ? "Attaching existing checkout (no Git changes)" : restore ? `Reattaching worktree at ${p.path}` : `Creating worktree at ${p.path}`);
     const result = await host.call("create", { plan: p, inputs: ctx.inputs, pathKey: ctx.pathKey, initSubmodules: (await settings.get()).initSubmodules, ...(restore ? { restoreFrom } : {}) }, options);
     for (const line of result.log) ctx.report.log(line);
@@ -127,7 +116,7 @@ export default function plugin(bb: BbPluginApi) {
   }
   /**
    * An attached checkout's path is known before create, so core claims it then and a thread joins the environment
-   * already recorded there (BB's version-1 adapter folded such creates into it). Worktrees this plugin creates
+   * already recorded there. Worktrees this plugin creates
    * return null: their paths can depend on launch-time names ({pathKey}, BB's branch name). Core also locates
    * before restores and retries, so the host answers from Git state alone, never from a fresh plan.
    */
@@ -163,7 +152,7 @@ export default function plugin(bb: BbPluginApi) {
     apiVersion: 2, id: PROVIDER_ID, displayName: "Flexible Worktrees",
     description: "Work on a PR, branch, or new task in its own worktree, or reuse a checkout. Files are always retained.",
     icon: "FolderGit", requires: { gitCheckout: true }, inputs: inputsSchema,
-    // Path keys keep BB's default: the thread's ID (version 2's per-environment, version 1's per-thread).
+    // Path keys keep BB's default, per-environment: the driving thread's ID.
     policy: { retireGraceMs: null },
     locate,
     async validate(ctx) {

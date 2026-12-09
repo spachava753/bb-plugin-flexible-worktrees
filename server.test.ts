@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createFakePluginHost, makeMessageDispatchHookContext, makeHostResponse, makeThreadResponse, experimental_scanPublicSdkOnly } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, makeMessageDispatchHookContext, makeHostResponse, experimental_scanPublicSdkOnly } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
 import { inputsSchema } from "./contract";
 import type { Inputs, Plan } from "./inputs";
@@ -106,30 +106,6 @@ it("locates attached checkouts for core to claim and share, and nothing it would
   expect((await locate({ target: "branch", branch: "x" }, "/canonical/repo")).located).toEqual({ path: "/canonical/repo", reuse: true });
   expect((await locate({ target: "pr", number: 7, checkout: "branch" }, "/canonical/repo")).located).toEqual({ path: "/canonical/repo", reuse: true });
   expect((await locate({ target: "branch", branch: "x" }, null)).located).toBeNull();
-});
-
-it("still runs on BB before 0.51, which calls create with version-1 contexts", async () => {
-  // Version 1 passes a precomputed branch name and experimental_claimPath instead of branchName() and locate().
-  const t = launch("detached", method => method === "plan" ? planned("detached") : { path: "/canonical/repo", log: [] }, () => [], { target: "new" });
-  const legacy = (claim: (path: string) => Promise<boolean>) => ({
-    ...t.base, projectCheckout: { path: "/repo", experimental_ownsPath: false }, thread: makeThreadResponse(),
-    suggestedBranchName: "bb/legacy", experimental_claimPath: claim, attempt: 1, pathKey: "key", report, signal,
-  }) as never;
-  const claim = vi.fn(async () => true);
-  expect(await t.provider.create(legacy(claim))).toMatchObject({ status: "created", ownsPath: true });
-  expect(claim).toHaveBeenCalledWith("/canonical/repo");
-  expect(t.harness.experimental_hostRpcCalls.find(c => c.method === "plan")!.input).toMatchObject({ suggestedBranch: "bb/legacy" });
-  await t.harness.lifecycle.dispose();
-
-  for (const action of ["attach", "detached"] as const) {
-    // Claiming happens before anything is mutated, and a lost claim fails without touching the machine.
-    const lost = launch(action, method => {
-      if (method !== "plan") throw new Error("Must not mutate when claim failed");
-      return planned(action);
-    });
-    expect((await lost.provider.create(legacy(async () => false))).status).toBe("failed");
-    await lost.harness.lifecycle.dispose();
-  }
 });
 
 const env = (providerId: string | null, managed: boolean, projectId = "other-project", id = `env_${providerId}`) => ({

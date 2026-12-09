@@ -1,6 +1,6 @@
 # Flexible Worktrees for BB
 
-A new-thread environment provider where you pick **what** to work on (a pull request, a branch, an existing checkout, or a new task) and the plugin picks the Git steps: attach, check out, fetch and track, or create a branch. Requires BB 0.43+, Plugin SDK 0.4.87+, and Git 2.31+ on the selected machine. The GitHub CLI (`gh`) is optional.
+A new-thread environment provider where you pick **what** to work on (a pull request, a branch, an existing checkout, or a new task) and the plugin picks the Git steps: attach, check out, fetch and track, or create a branch. Requires BB 0.51+, Plugin SDK 0.6.216+, and Git 2.31+ on the selected machine. The GitHub CLI (`gh`) is optional.
 
 ## Install
 
@@ -126,12 +126,12 @@ Then BB runs the repository's `.bb-env-setup.sh` as usual. Problems in these ste
 **The plugin never removes directories or branches.** Archiving or deleting a thread, or explicitly deleting its environment, keeps the files. Cancelled or failed creation may also leave a worktree or branch. Agents and users manage worktrees with Git: `git worktree list`, and `git worktree remove /absolute/path` (without `--force`) when done.
 
 - Attached checkouts are never mutated and never owned. Attaching a path that another provider's BB environment manages (and might remove) is refused; reuse that environment instead. So is attaching a checkout that another provider's environment in the same project already uses, since BB allows one provider per checkout: reuse that environment, or delete it with `bb environment delete <id>` once its threads are archived.
-- Restoring a destroyed environment (BB versions with environment restore) reattaches the files it left behind. A created worktree is found through its ownership receipt and must still be the same worktree; if it was removed outside BB, restore fails without creating a replacement or changing anything. An attached checkout is resolved again from its inputs: a path attaches the same path, and a branch attaches the checkout that has it now (never a new worktree).
+- Restoring a destroyed environment reattaches the files it left behind. A created worktree is found through its ownership receipt and must still be the same worktree; if it was removed outside BB, restore fails without creating a replacement or changing anything. An attached checkout is resolved again from its inputs: a path attaches the same path, and a branch attaches the checkout that has it now (never a new worktree).
 - Newly created worktrees are marked owned so BB runs its normal `.bb-env-setup.sh` and `.bb-env-teardown.sh` hooks. Those repository scripts have their own side effects and are not controlled by this plugin.
 - Existing branches only ever move by a fast-forward, which runs inside the new worktree after it has checked the branch out, so the branch can't be checked out elsewhere meanwhile. Diverged branches are used as-is, and fast-forward can be turned off per launch. The only refs the plugin overwrites are its own `refs/flexible-worktrees/pr/<remote>/<n>`.
 - Existing destinations are refused, including empty directories. No force/reset/clean commands are used.
 - Git runs with argument arrays, never shell interpolation. This does not disable existing Git hooks or filters: creating a worktree runs Git's ordinary checkout behavior.
-- Canonical paths are claimed through BB: an attached checkout before launch, and a new worktree when its creation returns, since its path can depend on names BB assigns at launch (BB before 0.51 claims it before creation). Until then, the plugin refuses a destination that already exists, and Git refuses to add a worktree over one. A plugin-local ownership receipt lets retries reuse the original plan and recognize an already-created worktree without overwriting its files. A mismatched receipt is refused.
+- Canonical paths are claimed through BB: an attached checkout before launch, and a new worktree when its creation returns, since its path can depend on names BB assigns at launch. Until then, the plugin refuses a destination that already exists, and Git refuses to add a worktree over one. A plugin-local ownership receipt lets retries reuse the original plan and recognize an already-created worktree without overwriting its files. A mismatched receipt is refused.
 - Attached checkouts can be shared, so concurrent agents may edit the same files: a thread that attaches a checkout another BB environment in the same project already uses joins that environment. Use separate worktrees for isolation.
 
 ## CLI
@@ -145,6 +145,8 @@ The provider uses BB's normal thread command. `--environment-inputs` takes one o
 { "target": "pr", "number": 123 }                                  // add "checkout": "branch" to push
 { "target": "path", "path": "~/dev/other-clone" }
 ```
+
+The plugin ships a `flexible-worktrees` skill (`skills/flexible-worktrees/SKILL.md`) that BB loads into agent threads, so agents can start threads on it with these inputs.
 
 Creating targets accept `"location": { "root": "~/wt/{repo}", "folder": "x" }` to override the path template's parent directory (variables allowed) or folder name (one literal name). `remote` defaults to `origin`, or the only remote.
 
