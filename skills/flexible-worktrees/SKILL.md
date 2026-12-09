@@ -49,7 +49,7 @@ The `pathTemplate` setting is the full destination, including the folder name. T
 For each worktree it creates, the plugin runs these steps once, before the thread starts:
 
 1. If `.gitmodules` exists and `initSubmodules` is on (the default), it initializes submodules.
-2. If the repository tracks a `.worktreeinclude` file (gitignore patterns), it copies the matching untracked, ignored files (such as `.env`) from the project's checkout. Existing files are never replaced.
+2. If the repository tracks a `.worktreeinclude` file (gitignore patterns), it copies the untracked files that match them (such as `.env`) from the project's checkout. Existing files are never replaced.
 
 BB then runs the repository's `.bb-env-setup.sh` in the new worktree. Failed provisioning steps are logged and don't stop the launch; a failed setup script does. Attached checkouts get none of these steps.
 

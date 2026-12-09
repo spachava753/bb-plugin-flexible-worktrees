@@ -15,11 +15,12 @@ it("ships its skill where BB imports plugin skills, named after its folder", () 
   expect(frontmatter).toMatch(/^description: ".{40,}"$/m);
 });
 
-it("documents the registered provider id and only inputs the provider accepts", () => {
+it("documents the registered provider id and only inputs the provider accepts", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "flexible-worktrees" });
   plugin(bb);
   expect(skill).toContain(`--environment-provider ${[...harness.registrations.environmentProviders.keys()][0]}`);
   const examples = [...skill.matchAll(/`(\{"target":.*?\})`|'(\{"target":.*?\})'/g)].map(m => m[1] ?? m[2]!);
   expect(examples.length).toBeGreaterThanOrEqual(8);
   for (const example of examples) expect(() => inputsSchema.parse(JSON.parse(example)), example).not.toThrow();
+  await harness.lifecycle.dispose();
 });
